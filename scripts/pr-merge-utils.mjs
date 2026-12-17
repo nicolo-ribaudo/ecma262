@@ -198,4 +198,9 @@ export function pushToPr({ pr, remote, dryRun, mainTip, prTip, newTip, head }) {
       `\nPR #${pr} is ready: once CI passes, merge it with scripts/pr-merge.mjs ${pr}${remote === "upstream" ? "" : ` ${remote}`}`,
     );
   }
+
+  // for the gh workflow
+  if (!dryRun && process.env.GITHUB_OUTPUT) {
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, `head=${newTip}\n`);
+  }
 }

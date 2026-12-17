@@ -1,0 +1,158 @@
+name: 'ecma-262: auto-merge'
+
+# Merges the PRs that an editor has labeled as "ready to merge: auto rebase" that was:
+# - added at least 12h ago
+# - by an ECMA-262 editor
+# - with no further updates to the PR since the label was added
+# When these conditions are met, the PR is merged with the approach described in
+# scripts/pr-prepare-rebase.mjs.
+#
+# It uses a GH app to perform write actions so that it can write to forks and trigger CI.
+# The app needs:
+# - repository permissions: Contents (write), Pull requests (write),
+#   Issues (write), Checks (read), Commit statuses (read);
+# - to be allowed to push to main.
+#
+# The app uses the PR_MERGE_APP_CLIENT_ID variable and the PR_MERGE_APP_PRIVATE_KEY secret.
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # Only these users can mark PRs as ready to be merged.
+  EDITORS: gibson042,linusg,michaelficarra,nicolo-ribaudo,rbuckton
+  READY_LABEL: 'ready to merge: auto rebase'
+  IN_PROGRESS_LABEL: 'merge in progress'
+
+jobs:
+  find:
+    name: 'Find PRs to merge'
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'tc39/ecma262' }}
+    permissions:
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.find.outputs.prs }}
+
+    steps:
+      - name: Find the labeled PRs
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --label "$READY_LABEL" --limit 100 --json number --jq '"prs=\(map(.number) | sort)"' >> "$GITHUB_OUTPUT"
+
+  merge:
+    name: 'Merge #${{ matrix.pr }}'
+    needs: find
+    if: ${{ needs.find.outputs.prs != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      # write actions are done by the ecma262-bot app, so that its pushes trigger CI
+      contents: read
+    strategy:
+      # process one PR at a time, because each PR will need to be rebased on `main`
+      # after merging the previous one
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.find.outputs.prs) }}
+    env:
+      PR: ${{ matrix.pr }}
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Get a token for the app
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PR_MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PR_MERGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 'lts/*'
+
+      - name: Configure git
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        # TODO: replace 00000000 with the actual app ID
+        run: |
+          git config user.name 'ecma262-bot[bot]'
+          git config user.email "00000000000+ecma262-bot[bot]@users.noreply.github.com"
+          gh auth setup-git
+
+      - name: Check that the PR is ready
+        id: check
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        # sets `outputs.status` to "ready", "skipped", or "rejected"
+        run: node scripts/pr-check-ready.mjs --editors="$EDITORS" --label="$READY_LABEL" "$PR" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Reject the PR
+        if: ${{ steps.check.outputs.status == 'rejected' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REASON: ${{ steps.check.outputs.reason }}
+        run: |
+          gh pr comment "$PR" --body "This PR cannot be merged automatically: $REASON"
+          gh pr edit "$PR" --remove-label "$READY_LABEL"
+
+      - name: Rebase the PR
+        id: rebase
+        if: ${{ steps.check.outputs.status == 'ready' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        # sets `outputs.head` to the commit that it pushes to the PR.
+        run: |
+          gh pr edit "$PR" --add-label "$IN_PROGRESS_LABEL"
+          node scripts/pr-prepare-rebase.mjs "$PR" origin
+
+      - name: Wait for CI
+        if: ${{ steps.check.outputs.status == 'ready' }}
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          sleep 120
+          gh pr checks "$PR" --watch --fail-fast --interval 15
+
+      - name: Merge the PR
+        if: ${{ steps.check.outputs.status == 'ready' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD: ${{ steps.rebase.outputs.head }}
+        run: |
+          # Nobody must have touched the PR in the meanwhile.
+          gh pr view "$PR" --json state,headRefOid,labels --jq '
+            .state == "OPEN" and .headRefOid == env.HEAD and any(.labels[]; .name == env.IN_PROGRESS_LABEL)
+          ' | grep -qx true
+          node scripts/pr-merge.mjs "$PR" origin
+          gh pr edit "$PR" --remove-label "$IN_PROGRESS_LABEL" --remove-label "$READY_LABEL"
+
+      - name: Report that the PR could not be merged
+        if: ${{ (failure() || cancelled()) && steps.check.outputs.status == 'ready' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          gh pr comment "$PR" --body "This PR could not be merged automatically: see $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID for the details. Add the \"$READY_LABEL\" label again to retry."
+          gh pr edit "$PR" --remove-label "$IN_PROGRESS_LABEL" --remove-label "$READY_LABEL"
